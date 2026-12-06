@@ -351,6 +351,7 @@ function makeResponse(
       is_modality_switched: session.is_modality_switched,
       task_complete: taskComplete,
       return_home: returnHome,
+      sandbox: session.sandbox,
     },
     session,
   };

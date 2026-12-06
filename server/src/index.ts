@@ -7,7 +7,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import OpenAI from "openai";
 import speech from "@google-cloud/speech";
 import { loadPlans, resolvePrompt, getPrompts } from "./core/planRegistry.js";
-import { createSession, logEvent } from "./core/sessionContext.js";
+import { createSession, logEvent, resetTask } from "./core/sessionContext.js";
 import { startTask, handleVoiceTurn, handleTapSelection } from "./core/orchestrator.js";
 import {
   initDatabase,
@@ -52,6 +52,96 @@ await initDatabase();
 loadPlans();
 
 const sessions = new Map<string, SessionContext>();
+
+// ── খেলাঘর (practice / sandbox) helpers ───────────────────
+// In খেলাঘর the session is a throwaway simulation: no DB writes, state lives only
+// in the in-memory SessionContext and is discarded on exit. These helpers pick the
+// effective (sandbox-or-real) values and funnel every persistence site through one
+// branch, so a single `sandbox` flag (captured per request) fully isolates the DB.
+
+function dedupeByName<T extends { name: string }>(items: T[]): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const it of items) {
+    const key = (it.name ?? "").trim().toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(it);
+  }
+  return out;
+}
+
+function effBalanceOf(session: SessionContext, realBalance: number): number {
+  return session.sandbox ? session.sandbox_balance ?? realBalance : realBalance;
+}
+
+function effRecipientsOf(session: SessionContext) {
+  const real = getRecipients(session.participant_id);
+  return session.sandbox ? dedupeByName([...real, ...session.sandbox_recipients]) : real;
+}
+
+function effAgentsOf(session: SessionContext) {
+  const real = getAgents();
+  return session.sandbox ? dedupeByName([...real, ...session.sandbox_agents]) : real;
+}
+
+// Route EVERY money commit through here. `sandbox` is captured per-request before
+// any await, so a mid-turn mode toggle can never redirect a commit to the real DB.
+function commitTransaction(
+  session: SessionContext,
+  participant: { id: string },
+  effBal: number,
+  sandbox: boolean,
+) {
+  const amount = Number(session.filled_slots["amount"]);
+  if (!amount) return; // NaN / no-amount guard (both paths)
+  const newBalance = effBal - amount;
+  const counterparty = String(
+    session.filled_slots["recipient_name"] ?? session.filled_slots["biller"] ?? "",
+  );
+  if (sandbox) {
+    session.sandbox_balance = newBalance; // memory only — nothing persisted
+    return;
+  }
+  updateBalance(participant.id, newBalance);
+  addLedgerEntry(participant.id, session.session_id, session.task_type!, amount, counterparty, newBalance);
+}
+
+function persistContact(session: SessionContext, name: string, phone: string, sandbox: boolean) {
+  if (sandbox) {
+    session.sandbox_recipients.push({ id: `sbx-${Date.now()}`, name, phone, photo_url: "" });
+    return;
+  }
+  addRecipient(name, phone, session.participant_id);
+}
+
+function persistAgent(session: SessionContext, name: string, phone: string, sandbox: boolean) {
+  if (sandbox) {
+    session.sandbox_agents.push({ id: `sbx-${Date.now()}`, name, phone, location: "" });
+    return;
+  }
+  addAgent(name, phone);
+}
+
+// Enter/exit খেলাঘর. Abandons any half-done task, snapshots the real balance on
+// enter, discards sandbox state on exit. Never writes to the DB.
+function applySandboxMode(session: SessionContext, on: boolean, realBalance: number) {
+  resetTask(session);
+  session.sandbox = on;
+  session.sandbox_balance = on ? realBalance : null;
+  session.sandbox_recipients = [];
+  session.sandbox_agents = [];
+}
+
+// Voice command to toggle খেলাঘর (only honored at home). Deliberately keys on the
+// distinct word "খেলাঘর" (not the app's base "অনুশীলন" label).
+function detectSandboxCommand(transcript: string): "on" | "off" | null {
+  const t = transcript || "";
+  if (/খেলাঘর/.test(t) && /(চালু|শুরু|অন)/.test(t)) return "on";
+  if (/খেলাঘর/.test(t) && /(বন্ধ|অফ|বের)/.test(t)) return "off";
+  if (/(বের হন|বেরিয়ে|আসল মোড)/.test(t)) return "off";
+  return null;
+}
 
 // ── REST API ──────────────────────────────────────────────
 
@@ -351,6 +441,8 @@ function sessionResponse(participant: ReturnType<typeof getParticipant>) {
       is_modality_switched: false,
       task_complete: false,
       return_home: false,
+      sandbox: false,
+      balance: p.balance,
     },
   };
 }
@@ -534,6 +626,8 @@ app.post("/api/sessions", (req, res) => {
       is_modality_switched: false,
       task_complete: false,
       return_home: false,
+      sandbox: false,
+      balance: participant.balance,
     },
   });
 });
@@ -552,63 +646,81 @@ app.post("/api/voice-turn", async (req, res) => {
     return;
   }
 
+  // খেলাঘর voice toggle — only at home (no active task), before classification.
+  if (!session.task_type) {
+    const cmd = detectSandboxCommand(transcript);
+    if (cmd) {
+      applySandboxMode(session, cmd === "on", participant.balance);
+      session.events = [];
+      const pid = cmd === "on" ? "sandbox.entered" : "sandbox.exited";
+      res.json({
+        prompt_text: resolvePrompt(pid),
+        prompt_id: pid,
+        ui_update: {
+          screen: "home",
+          filled_slots: {},
+          show_mic: true,
+          is_modality_switched: false,
+          task_complete: false,
+          return_home: false,
+          sandbox: session.sandbox,
+          balance: effBalanceOf(session, participant.balance),
+        },
+      });
+      return;
+    }
+  }
+
+  // Capture the mode BEFORE any await so a concurrent /api/mode toggle can never
+  // redirect this turn's commit to the real DB.
+  const sandbox = session.sandbox;
+
   const prevTaskType = session.task_type;
   const prevRetryCount = session.retry_count;
   const prevModality = session.is_modality_switched;
 
-  const recipients = getRecipients(session.participant_id);
-  const agents = getAgents();
+  const recipients = effRecipientsOf(session);
+  const agents = effAgentsOf(session);
   const result = await handleVoiceTurn(
     session,
     transcript,
     recipients,
     participant.pin,
-    participant.balance,
+    effBalanceOf(session, participant.balance),
     agents,
   );
 
-  // ── Metric tracking ──────────────────────────────────
-  // Detect new task start (task_type changed from null to something)
-  if (!prevTaskType && session.task_type) {
-    startTaskMetric(session.session_id, session.task_type);
-  }
-
-  // Detect retry (retry_count incremented)
-  if (session.retry_count > prevRetryCount) {
-    incrementRetry(session.session_id);
-  }
-
-  // Detect modality switch
-  if (session.is_modality_switched && !prevModality) {
-    incrementModalitySwitch(session.session_id);
-  }
-
-  // Detect help request from events
-  const hasHelpEvent = session.events.some(
-    (e) => e.kind === "classify" && (e.data as any)?.classification?.type === "help_request",
-  );
-  if (hasHelpEvent) {
-    incrementHelp(session.session_id);
-  }
-
-  // Detect task completion
-  if (result.ui_update.task_complete) {
-    endTaskMetric(session.session_id, true);
-    const amount = session.filled_slots["amount"] as number;
-    const newBalance = participant.balance - amount;
-    updateBalance(participant.id, newBalance);
-    addLedgerEntry(
-      participant.id,
-      session.session_id,
-      session.task_type!,
-      amount,
-      String(session.filled_slots["recipient_name"] ?? session.filled_slots["biller"] ?? ""),
-      newBalance,
+  // ── Metric tracking (skipped entirely in খেলাঘর) ─────────
+  if (!sandbox) {
+    // Detect new task start (task_type changed from null to something)
+    if (!prevTaskType && session.task_type) {
+      startTaskMetric(session.session_id, session.task_type);
+    }
+    // Detect retry (retry_count incremented)
+    if (session.retry_count > prevRetryCount) {
+      incrementRetry(session.session_id);
+    }
+    // Detect modality switch
+    if (session.is_modality_switched && !prevModality) {
+      incrementModalitySwitch(session.session_id);
+    }
+    // Detect help request from events
+    const hasHelpEvent = session.events.some(
+      (e) => e.kind === "classify" && (e.data as any)?.classification?.type === "help_request",
     );
+    if (hasHelpEvent) {
+      incrementHelp(session.session_id);
+    }
+  }
+
+  // Detect task completion → commit (gated on the captured sandbox flag)
+  if (result.ui_update.task_complete) {
+    if (!sandbox) endTaskMetric(session.session_id, true);
+    commitTransaction(session, participant, effBalanceOf(session, participant.balance), sandbox);
   }
 
   // Detect task abort (was active, now back to home with no completion)
-  if (prevTaskType && !session.task_type && !result.ui_update.task_complete && prevTaskType !== "add_contact" && prevTaskType !== "add_agent") {
+  if (!sandbox && prevTaskType && !session.task_type && !result.ui_update.task_complete && prevTaskType !== "add_contact" && prevTaskType !== "add_agent") {
     endTaskMetric(session.session_id, false);
   }
 
@@ -619,7 +731,7 @@ app.post("/api/voice-turn", async (req, res) => {
     const phoneNumber = result.ui_update.filled_slots["phone_number"] as string
       ?? session.filled_slots["phone_number"] as string;
     if (contactName && phoneNumber) {
-      addRecipient(contactName, phoneNumber, session.participant_id);
+      persistContact(session, contactName, phoneNumber, sandbox);
     }
   }
 
@@ -630,21 +742,29 @@ app.post("/api/voice-turn", async (req, res) => {
     const agentPhone = result.ui_update.filled_slots["phone_number"] as string
       ?? session.filled_slots["phone_number"] as string;
     if (agentName && agentPhone) {
-      addAgent(agentName, agentPhone);
+      persistAgent(session, agentName, agentPhone, sandbox);
     }
   }
 
-  for (const event of session.events) {
-    saveVoiceEvent(
-      event.event_id,
-      event.session_id,
-      event.timestamp,
-      event.kind,
-      event.stage_id,
-      event.data,
-    );
+  // Flush voice events to disk — skipped in খেলাঘর (keeps it fully ephemeral)
+  if (!sandbox) {
+    for (const event of session.events) {
+      saveVoiceEvent(
+        event.event_id,
+        event.session_id,
+        event.timestamp,
+        event.kind,
+        event.stage_id,
+        event.data,
+      );
+    }
   }
   session.events = [];
+
+  // Authoritative balance + mode echoed to the client every turn.
+  const freshBalance = getParticipant(session.participant_id)?.balance ?? participant.balance;
+  result.ui_update.balance = session.sandbox ? session.sandbox_balance ?? freshBalance : freshBalance;
+  result.ui_update.sandbox = session.sandbox;
 
   res.json(result);
 });
@@ -657,54 +777,45 @@ app.post("/api/tap", async (req, res) => {
     return;
   }
 
+  const participant = getParticipant(session.participant_id)!;
+  // Capture the mode BEFORE any await (race-safe, same reason as /api/voice-turn).
+  const sandbox = session.sandbox;
+
   const prevTaskType = session.task_type;
   const prevRetryCount = session.retry_count;
   const prevModality = session.is_modality_switched;
 
-  const participant = getParticipant(session.participant_id)!;
-  const recipients = getRecipients(session.participant_id);
-  const agents = getAgents();
+  const recipients = effRecipientsOf(session);
+  const agents = effAgentsOf(session);
   const result = await handleTapSelection(
     session,
     tap_type,
     tap_value,
     recipients,
     participant.pin,
-    participant.balance,
+    effBalanceOf(session, participant.balance),
     agents,
   );
 
-  // ── Metric tracking ──────────────────────────────────
-  if (!prevTaskType && session.task_type) {
-    startTaskMetric(session.session_id, session.task_type);
-  }
-
-  if (session.retry_count > prevRetryCount) {
-    incrementRetry(session.session_id);
-  }
-
-  if (session.is_modality_switched && !prevModality) {
-    incrementModalitySwitch(session.session_id);
-  }
-
-  if (result.ui_update.task_complete) {
-    endTaskMetric(session.session_id, true);
-    const amount = session.filled_slots["amount"] as number;
-    if (amount) {
-      const newBalance = participant.balance - amount;
-      updateBalance(participant.id, newBalance);
-      addLedgerEntry(
-        participant.id,
-        session.session_id,
-        session.task_type!,
-        amount,
-        String(session.filled_slots["recipient_name"] ?? session.filled_slots["biller"] ?? ""),
-        newBalance,
-      );
+  // ── Metric tracking (skipped entirely in খেলাঘর) ─────────
+  if (!sandbox) {
+    if (!prevTaskType && session.task_type) {
+      startTaskMetric(session.session_id, session.task_type);
+    }
+    if (session.retry_count > prevRetryCount) {
+      incrementRetry(session.session_id);
+    }
+    if (session.is_modality_switched && !prevModality) {
+      incrementModalitySwitch(session.session_id);
     }
   }
 
-  if (prevTaskType && !session.task_type && !result.ui_update.task_complete && prevTaskType !== "add_contact" && prevTaskType !== "add_agent") {
+  if (result.ui_update.task_complete) {
+    if (!sandbox) endTaskMetric(session.session_id, true);
+    commitTransaction(session, participant, effBalanceOf(session, participant.balance), sandbox);
+  }
+
+  if (!sandbox && prevTaskType && !session.task_type && !result.ui_update.task_complete && prevTaskType !== "add_contact" && prevTaskType !== "add_agent") {
     endTaskMetric(session.session_id, false);
   }
 
@@ -713,7 +824,7 @@ app.post("/api/tap", async (req, res) => {
     const contactName = result.ui_update.filled_slots["contact_name"] as string;
     const phoneNumber = result.ui_update.filled_slots["phone_number"] as string;
     if (contactName && phoneNumber) {
-      addRecipient(contactName, phoneNumber, session.participant_id);
+      persistContact(session, contactName, phoneNumber, sandbox);
     }
   }
 
@@ -722,23 +833,66 @@ app.post("/api/tap", async (req, res) => {
     const agentName = result.ui_update.filled_slots["agent_name"] as string;
     const agentPhone = result.ui_update.filled_slots["phone_number"] as string;
     if (agentName && agentPhone) {
-      addAgent(agentName, agentPhone);
+      persistAgent(session, agentName, agentPhone, sandbox);
     }
   }
 
-  for (const event of session.events) {
-    saveVoiceEvent(
-      event.event_id,
-      event.session_id,
-      event.timestamp,
-      event.kind,
-      event.stage_id,
-      event.data,
-    );
+  // Flush voice events to disk — skipped in খেলাঘর (keeps it fully ephemeral)
+  if (!sandbox) {
+    for (const event of session.events) {
+      saveVoiceEvent(
+        event.event_id,
+        event.session_id,
+        event.timestamp,
+        event.kind,
+        event.stage_id,
+        event.data,
+      );
+    }
   }
   session.events = [];
 
+  // Authoritative balance + mode echoed to the client every turn.
+  const freshBalance = getParticipant(session.participant_id)?.balance ?? participant.balance;
+  result.ui_update.balance = session.sandbox ? session.sandbox_balance ?? freshBalance : freshBalance;
+  result.ui_update.sandbox = session.sandbox;
+
   res.json(result);
+});
+
+// ── খেলাঘর (practice / sandbox) mode toggle ───────────────
+app.post("/api/mode", (req, res) => {
+  const { session_id, sandbox } = req.body;
+  const session = sessions.get(session_id);
+  if (!session) {
+    res.status(404).json({ error: "session not found" });
+    return;
+  }
+  const participant = getParticipant(session.participant_id);
+  if (!participant) {
+    res.status(404).json({ error: "participant not found" });
+    return;
+  }
+
+  const on = sandbox === true;
+  applySandboxMode(session, on, participant.balance); // resets any half-done task; no DB writes
+  session.events = []; // drop toggle events — practice mode is not logged
+
+  const pid = on ? "sandbox.entered" : "sandbox.exited";
+  res.json({
+    prompt_text: resolvePrompt(pid),
+    prompt_id: pid,
+    ui_update: {
+      screen: "home",
+      filled_slots: {},
+      show_mic: true,
+      is_modality_switched: false,
+      task_complete: false,
+      return_home: false,
+      sandbox: session.sandbox,
+      balance: effBalanceOf(session, participant.balance),
+    },
+  });
 });
 
 // ── Instrumentation / Export routes ─────────────────────

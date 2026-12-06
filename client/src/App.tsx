@@ -180,6 +180,26 @@ function App() {
     session.sendTranscript(phrase);
   }, [session.sendTranscript]);
 
+  // খেলাঘর (practice / sandbox) mode toggle
+  const handleEnterSandbox = useCallback(() => {
+    session.setSandbox(true);
+  }, [session.setSandbox]);
+
+  const handleExitSandbox = useCallback(() => {
+    session.setSandbox(false);
+  }, [session.setSandbox]);
+
+  // Tint the whole app (dashed teal frame) while in খেলাঘর, distinct from the
+  // always-on red "অনুশীলন" watermark.
+  useEffect(() => {
+    try {
+      document.body.classList.toggle("sandbox-active", session.sandbox);
+    } catch {}
+    return () => {
+      try { document.body.classList.remove("sandbox-active"); } catch {}
+    };
+  }, [session.sandbox]);
+
   const screen = session.uiUpdate.screen;
   const slots = session.uiUpdate.filled_slots;
 
@@ -209,6 +229,15 @@ function App() {
     <>
       <PracticeWatermark />
       <header className="app-header">কথা — অনুশীলন</header>
+
+      {session.sandbox && (
+        <div className="sandbox-bar">
+          <span className="sandbox-bar-label">🧪 খেলাঘর মোড চালু — কিছুই সেভ হবে না</span>
+          <button className="sandbox-exit-btn" onClick={handleExitSandbox} disabled={session.isLoading}>
+            বের হন ✕
+          </button>
+        </div>
+      )}
 
       {session.error && (
         <div className="status-bar" style={{ color: "var(--danger)" }}>
@@ -241,6 +270,9 @@ function App() {
         <HomePage
           onTaskSelect={handleTaskSelect}
           promptText={session.promptText}
+          sandbox={session.sandbox}
+          onEnterSandbox={handleEnterSandbox}
+          disabled={session.isLoading}
         />
       )}
 
@@ -289,7 +321,7 @@ function App() {
       {screen === "balance" && (
         <BalancePage
           promptText={session.promptText}
-          balance={Number(session.participant?.balance ?? 0)}
+          balance={Number(session.displayBalance ?? session.participant?.balance ?? 0)}
           transactions={(slots.transactions as unknown as Array<{ type: string; amount: number; counterparty: string; date: string }>) ?? undefined}
           onAutoAdvance={handleAutoAdvance}
         />

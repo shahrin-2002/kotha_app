@@ -188,7 +188,7 @@ export function useVoice() {
       // "Activity" = loud enough audio OR a new interim word from Google. When
       // neither happens for the silence window, tell the server to finalize.
       const now = Date.now();
-      if (now - captureStartRef.current < 350) return; // grace period (ignore TTS-tail echo)
+      if (now - captureStartRef.current < 200) return; // grace period (ignore TTS-tail echo)
       let peak = 0;
       for (let i = 0; i < data.length; i++) { const a = Math.abs(data[i]); if (a > peak) peak = a; }
       frameCountRef.current++;
@@ -197,7 +197,7 @@ export function useVoice() {
         startedRef.current = true;
         lastActivityRef.current = now;
       }
-      if (startedRef.current && !stoppedRef.current && now - lastActivityRef.current > (longPauseRef.current ? 2000 : 900)) {
+      if (startedRef.current && !stoppedRef.current && now - lastActivityRef.current > (longPauseRef.current ? 1200 : 550)) {
         stoppedRef.current = true;
         capturingRef.current = false;
         try { wsRef.current!.send(JSON.stringify({ type: "stop" })); } catch {}

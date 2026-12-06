@@ -73,6 +73,15 @@ export interface SessionContext {
   task_started_at: string | null;
   awaiting_post_transaction: boolean;
   events: VoiceEvent[];
+  // ── খেলাঘর (practice / sandbox) mode ──────────────────────
+  // When `sandbox` is true the session runs as a throwaway simulation: no DB
+  // writes happen (balance/ledger/contacts/agents), everything lives only in
+  // these in-memory fields and is discarded on exit. These survive resetTask so
+  // the mode + running balance persist across tasks within one session.
+  sandbox: boolean;
+  sandbox_balance: number | null;      // live spendable balance while in sandbox
+  sandbox_recipients: Recipient[];     // contacts added during this sandbox session
+  sandbox_agents: Agent[];             // agents added during this sandbox session
 }
 
 export interface VoiceEvent {
@@ -94,6 +103,8 @@ export interface OrchestratorResponse {
     is_modality_switched: boolean;
     task_complete: boolean;
     return_home: boolean;
+    sandbox: boolean;
+    balance?: number;
   };
   session: SessionContext;
 }

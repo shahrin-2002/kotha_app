@@ -75,6 +75,63 @@ body {
   font-weight: 700;
 }
 
+/* ── খেলাঘর (practice / sandbox) mode — teal, deliberately unlike the red watermark ── */
+.sandbox-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  background: #00897b;
+  color: #ffffff;
+  padding: 0.5rem 0.9rem;
+  font-weight: 700;
+  font-size: 0.95rem;
+}
+
+.sandbox-bar-label {
+  font-family: 'Noto Sans Bengali', 'Hind Siliguri', sans-serif;
+  letter-spacing: normal;
+}
+
+.sandbox-exit-btn {
+  flex: 0 0 auto;
+  background: #ffffff;
+  color: #00695c;
+  border: none;
+  border-radius: 999px;
+  padding: 0.4rem 0.9rem;
+  font-weight: 700;
+  font-size: 0.95rem;
+  min-height: var(--touch-min);
+  font-family: 'Noto Sans Bengali', 'Hind Siliguri', sans-serif;
+  cursor: pointer;
+}
+.sandbox-exit-btn:disabled { opacity: 0.6; }
+
+/* Dashed teal frame around the whole app while in খেলাঘর */
+body.sandbox-active #root {
+  outline: 3px dashed #00897b;
+  outline-offset: -3px;
+}
+
+/* Home-screen entry control */
+.sandbox-enter-btn {
+  display: block;
+  width: calc(100% - 2rem);
+  margin: 1rem auto 0.5rem;
+  background: #e0f2f1;
+  color: #00695c;
+  border: 2px solid #00897b;
+  border-radius: 12px;
+  padding: 0.9rem 1rem;
+  font-weight: 700;
+  font-size: 1.05rem;
+  min-height: var(--touch-min);
+  font-family: 'Noto Sans Bengali', 'Hind Siliguri', sans-serif;
+  cursor: pointer;
+}
+.sandbox-enter-btn:disabled { opacity: 0.6; }
+
 /* ── Header ── */
 .app-header {
   background: var(--primary);

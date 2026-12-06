@@ -3,9 +3,12 @@ import { IconTile } from "../components/IconTile";
 interface HomePageProps {
   onTaskSelect: (taskType: string) => void;
   promptText: string;
+  sandbox?: boolean;
+  onEnterSandbox?: () => void;
+  disabled?: boolean;
 }
 
-export function HomePage({ onTaskSelect, promptText }: HomePageProps) {
+export function HomePage({ onTaskSelect, promptText, sandbox, onEnterSandbox, disabled }: HomePageProps) {
   return (
     <div className="page">
       <p className="prompt-text">{promptText}</p>
@@ -36,6 +39,16 @@ export function HomePage({ onTaskSelect, promptText }: HomePageProps) {
           onClick={() => onTaskSelect("check_balance")}
         />
       </div>
+
+      {!sandbox && onEnterSandbox && (
+        <button
+          className="sandbox-enter-btn"
+          onClick={onEnterSandbox}
+          disabled={disabled}
+        >
+          🧪 খেলাঘর মোডে অনুশীলন করুন
+        </button>
+      )}
     </div>
   );
 }

@@ -13,6 +13,10 @@ export function createSession(participantId: string): SessionContext {
     task_started_at: null,
     awaiting_post_transaction: false,
     events: [],
+    sandbox: false,
+    sandbox_balance: null,
+    sandbox_recipients: [],
+    sandbox_agents: [],
   };
 }
 
